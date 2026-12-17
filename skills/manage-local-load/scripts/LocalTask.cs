@@ -1,0 +1,315 @@
+// Build with the 64-bit .NET Framework csc.exe /optimize+ /platform:x64 LocalTask.cs
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using Microsoft.Win32.SafeHandles;
+using System.Runtime.InteropServices;
+using System.Text;
+
+internal static class LocalTask
+{
+    [StructLayout(LayoutKind.Sequential)]
+    struct Accounting {
+        public long user, kernel, periodUser, periodKernel;
+        public uint faults, processes, active, terminated;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Limits {
+        public long processTime, jobTime;
+        public uint flags;
+        public UIntPtr minWorkingSet, maxWorkingSet;
+        public uint active;
+        public UIntPtr affinity;
+        public uint priority, schedulingClass;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct CpuRate { public uint flags, rate; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Memory {
+        public uint length, load;
+        public ulong physical, available, page, availablePage, address, availableAddress, extended;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct LastInput { public uint size, time; }
+
+    const string K = "kernel32.dll";
+    [DllImport(K, SetLastError=true)] static extern IntPtr CreateJobObject(IntPtr security, string name);
+    [DllImport(K, SetLastError=true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport(K, SetLastError=true)] static extern bool SetInformationJobObject(IntPtr job, int kind, ref Limits info, int length);
+    [DllImport(K, SetLastError=true)] static extern bool SetInformationJobObject(IntPtr job, int kind, ref CpuRate info, int length);
+    [DllImport(K, SetLastError=true)] static extern bool QueryInformationJobObject(IntPtr job, int kind, out Accounting info, int length, IntPtr returned);
+    [DllImport(K, SetLastError=true)] static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
+    [DllImport(K, SetLastError=true)] static extern bool GlobalMemoryStatusEx(ref Memory status);
+    [DllImport(K)] static extern uint GetTickCount();
+    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInput input);
+
+    const int SampleMs = 2000;
+    [Flags] enum Heavy { None = 0, Ram = 1, Gpu = 2, IO = 4 }
+    static IntPtr job;
+    static void Check(bool ok) {
+        if (!ok) throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
+    static void SetCap(int hundredths) {
+        // JobObjectCpuRateControlInformation: ENABLE | HARD_CAP, in hundredths of a percent.
+        var rate = new CpuRate { flags = 1 | 4, rate = (uint)hundredths };
+        Check(SetInformationJobObject(job, 15, ref rate, Marshal.SizeOf(rate)));
+    }
+    struct Sample {
+        public long total, idle, task;
+        public int freeMiB;
+        public uint processes;
+        public bool interactive;
+    }
+    static Sample Read() {
+        long idle, kernel, user;
+        Accounting a;
+        var m = new Memory { length = (uint)Marshal.SizeOf(typeof(Memory)) };
+        var input = new LastInput { size = (uint)Marshal.SizeOf(typeof(LastInput)) };
+        Check(GetSystemTimes(out idle, out kernel, out user));
+        Check(QueryInformationJobObject(job, 1, out a, Marshal.SizeOf(typeof(Accounting)), IntPtr.Zero));
+        Check(GlobalMemoryStatusEx(ref m));
+        return new Sample {
+            total = kernel + user, idle = idle, task = a.user + a.kernel,
+            freeMiB = (int)(Math.Min(m.available, m.availablePage) >> 20), processes = a.active,
+            interactive = !GetLastInputInfo(ref input) || unchecked(GetTickCount() - input.time) < 20000
+        };
+    }
+
+    // One seat per live task, plus a common CPU budget in 5-point units.
+    // The empty file is opened read-only. Windows releases all leases on exit.
+    sealed class Pool : IDisposable {
+        const int Seats = 64, Stride = 101, FirstUnit = (Seats + 1) * Stride, End = FirstUnit + 18;
+        readonly FileStream file = File.OpenRead(Path.ChangeExtension(typeof(LocalTask).Assembly.Location, ".pool"));
+        [DllImport(K, SetLastError=true)] static extern bool LockFile(SafeFileHandle file, int offset, int high, int length, int upper);
+        [DllImport(K, SetLastError=true)] static extern bool UnlockFile(SafeFileHandle file, int offset, int high, int length, int upper);
+        int seat, used, budget, previous, older;
+        public int Count, Share;
+        public bool Leader;
+        bool Take(int offset, int length = 1) {
+            if (LockFile(file.SafeFileHandle, offset, 0, length, 0)) return true;
+            int error = Marshal.GetLastWin32Error();
+            if (error != 33) throw new Win32Exception(error);
+            return false;
+        }
+        void Release(int offset, int length = 1) {
+            Check(UnlockFile(file.SafeFileHandle, offset, 0, length, 0));
+        }
+        bool Held(int offset) {
+            if (!Take(offset)) return true;
+            Release(offset);
+            return false;
+        }
+        // Only the heavy phase reserves a slot. Waiters hold neither slots nor CPU shares.
+        public void Acquire(Heavy needed, bool trace) {
+            if (needed == Heavy.None) return;
+            bool waiting = false;
+            while (true) {
+                int held = 0;
+                for (int bit = 1; bit <= (int)Heavy.IO; bit <<= 1) {
+                    if (((int)needed & bit) == 0) continue;
+                    if (!Take(End + bit)) break;
+                    held |= bit;
+                }
+                if (held == (int)needed) {
+                    if (trace) Console.Error.WriteLine("acquired={0}", needed);
+                    return;
+                }
+                for (int bit = 1; bit <= (int)Heavy.IO; bit <<= 1)
+                    if ((held & bit) != 0) Release(End + bit);
+                if (trace && !waiting) Console.Error.WriteLine("waiting={0}", needed);
+                waiting = true;
+                System.Threading.Thread.Sleep(SampleMs);
+            }
+        }
+        // Amounts are in hundredths of machine CPU. Each seat also holds its
+        // latest request and current reservation, separate from the usage meter.
+        const int Full = 10000;
+        static int RequestSlot(int peer) { return Full + (peer / Stride) * 2 * Full; }
+        int last = Full, prior = Full;
+        public int Request { get; private set; }
+        readonly int[] requests = new int[Seats];
+
+        void Report(int offset, int from, int to) {
+            if (from == to) return;
+            if (from > 0) Release(offset, from);
+            if (to > 0 && !Take(offset, to)) throw new IOException("CPU seat is in use");
+        }
+        int ReadAmount(int offset, int max) {
+            int low = 0, high = max + 1;
+            while (high - low > 1) {
+                int mid = (low + high) / 2;
+                if (Held(offset + mid - 1)) low = mid;
+                else high = mid;
+            }
+            return low;
+        }
+        int Demand(double own) {
+            // A task near its limit may be throttled. Let it compete for all spare CPU.
+            int measured = (int)Math.Round(own * 100);
+            // Reserve 25% headroom plus half a point. Round to quarter points to avoid churn.
+            int wanted = measured * 5 >= Share * 4 ? Full : 50 + ((measured + 10) / 20) * 25;
+            return Median(Math.Min(Full, wanted), ref last, ref prior);
+        }
+        // Max-min fairness: satisfy small requests first, then split what remains.
+        static int Allocate(int total, int mine, int[] needs, int count) {
+            Array.Sort(needs, 0, count);
+            int left = total;
+            for (int i = 0; i < count; i++) {
+                int fair = left / (count - i);
+                if (needs[i] >= fair) return Math.Min(mine, fair);
+                left -= needs[i];
+            }
+            // No one is throttled. Keep the unused capacity available for bursts.
+            return mine + left / count;
+        }
+        void Publish(int limit) {
+            if (Leader) Release(FirstUnit + budget / 5);
+            budget = limit;
+            int first = FirstUnit + budget / 5;
+            if (!Take(first)) throw new IOException("CPU pool is in use");
+            Leader = true;
+        }
+        // Median of three budget estimates rejects a single spike in either direction.
+        static int Median(int estimate, ref int previous, ref int older) {
+            int middle = estimate + previous + older - Math.Min(estimate, Math.Min(previous, older))
+                - Math.Max(estimate, Math.Max(previous, older));
+            older = previous;
+            previous = estimate;
+            return middle;
+        }
+        public int Sync(Sample now, double busy, double own) {
+            while (!Take(0)) System.Threading.Thread.Sleep(1);
+            try {
+                bool joining = seat == 0;
+                if (joining) {
+                    for (int i = 1; i <= Seats; i++) if (Take(i * Stride)) { seat = i * Stride; break; }
+                    if (seat == 0) throw new IOException("All CPU pool seats are occupied");
+                }
+                int current = Math.Min(100, Math.Max(0, (int)Math.Round(own)));
+                Report(seat + 1, used, current);
+                used = current;
+                int wanted = joining ? Full : Demand(own);
+                Report(RequestSlot(seat), Request, wanted);
+                Request = wanted;
+                if (!Leader) {
+                    int unit = FirstUnit + 1;
+                    while (unit < End && !Held(unit)) unit++;
+                    if (unit == End) {
+                        Publish(budget == 0 ? 25 : budget);
+                        older = previous = budget;
+                    } else budget = (unit - FirstUnit) * 5;
+                }
+                Count = 1;
+                double managed = own;
+                int reserved = 0;
+                requests[0] = Request;
+                for (int peer = Stride; peer <= Seats * Stride; peer += Stride) {
+                    if (peer == seat || !Held(peer)) continue;
+                    if (Leader) managed += ReadAmount(peer + 1, 100);
+                    requests[Count++] = ReadAmount(RequestSlot(peer), Full);
+                    reserved += ReadAmount(RequestSlot(peer) + Full, Full);
+                }
+                if (Leader && !joining) {
+                    int goal = now.interactive ? 65 : 85;
+                    int estimate = goal - (int)Math.Round(Math.Max(0, busy - managed));
+                    int memory = 5 + (now.freeMiB - 2048) * 80 / 3072;
+                    int next = Math.Min(goal, Median(Math.Max(5, Math.Min(memory, estimate)), ref previous, ref older));
+                    if (next <= budget - 5 || next >= budget + 10) Publish((next + 2) / 5 * 5);
+                }
+                int total = budget * 100;
+                int nextShare = Allocate(total, Request, requests, Count);
+                // Borrow only released capacity. Give new jobs a small starting slice.
+                int available = Math.Max(total - reserved, joining ? 100 : Share);
+                nextShare = Math.Min(nextShare, available);
+                if (joining && Count > 1) nextShare = Math.Min(500, nextShare);
+                Report(RequestSlot(seat) + Full, Share, nextShare);
+                Share = nextShare;
+                return budget;
+            } finally { Release(0); }
+        }
+        public void Dispose() { file.Dispose(); }
+    }
+
+    // Forward arguments to a Windows executable, including empty strings and quoted paths.
+    static string Quote(string value) {
+        var b = new StringBuilder("\"");
+        int slashes = 0;
+        foreach (char c in value) {
+            if (c == '\\') { ++slashes; continue; }
+            b.Append('\\', c == '"' ? 2 * slashes + 1 : slashes).Append(c);
+            slashes = 0;
+        }
+        return b.Append('\\', slashes * 2).Append('"').ToString();
+    }
+    static int Run(string[] args) {
+        bool trace = false;
+        Heavy needed = Heavy.None;
+        int start = 0;
+        while (start < args.Length) {
+            string flag = args[start];
+            if (flag == "--trace") trace = true;
+            else if (flag == "--ram") needed |= Heavy.Ram;
+            else if (flag == "--gpu") needed |= Heavy.Gpu;
+            else if (flag == "--io") needed |= Heavy.IO;
+            else break;
+            start++;
+        }
+        if (args.Length <= start) {
+            Console.Error.WriteLine("Usage: LocalTask.exe [--trace] [--ram] [--gpu] [--io] executable [arguments...]");
+            return 2;
+        }
+        // Only this launcher joins the new job. The calling shell stays outside.
+        job = CreateJobObject(IntPtr.Zero, null);
+        Check(job != IntPtr.Zero);
+        var limits = new Limits { flags = 0x20, priority = (uint)ProcessPriorityClass.BelowNormal };
+        Check(SetInformationJobObject(job, 2, ref limits, Marshal.SizeOf(limits)));
+        using (var pool = new Pool()) {
+            pool.Acquire(needed, trace);
+            return Launch(args, start, trace, pool);
+        }
+    }
+    static int Launch(string[] args, int start, bool trace, Pool pool) {
+        Check(AssignProcessToJobObject(job, Process.GetCurrentProcess().Handle));
+        Sample before = Read();
+        int budget = pool.Sync(before, 0, 0);
+        int cap = pool.Share;
+        SetCap(cap);
+        string file = args[start];
+        var argv = new StringBuilder();
+        if (file.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) || file.EndsWith(".bat", StringComparison.OrdinalIgnoreCase)) {
+            // Keep batch arguments as data when crossing into PowerShell.
+            argv.Append("-NoProfile -CommandWithArgs ").Append(Quote("$exe = $args[0]; $rest = @($args | Select-Object -Skip 1); & $exe @rest; exit $LASTEXITCODE")).Append(' ').Append(Quote(file));
+            file = "pwsh.exe";
+        }
+        for (int i = start + 1; i < args.Length; i++) {
+            if (argv.Length > 0) argv.Append(' ');
+            argv.Append(Quote(args[i]));
+        }
+        var launch = new ProcessStartInfo(file, argv.ToString()) { UseShellExecute = false };
+        using (Process child = Process.Start(launch)) {
+            bool exited = false;
+            while (true) {
+                if (exited) System.Threading.Thread.Sleep(SampleMs);
+                else exited = child.WaitForExit(SampleMs);
+                Sample now = Read();
+                // Account for children that outlive their immediate parent.
+                if (exited && now.processes == 1) break;
+                double interval = now.total - before.total;
+                if (interval <= 0) continue;
+                double own = 100 * (now.task - before.task) / interval;
+                double busy = 100 * (1 - (now.idle - before.idle) / interval);
+                before = now;
+                budget = pool.Sync(now, busy, own);
+                if (cap != pool.Share) { cap = pool.Share; SetCap(cap); }
+                if (trace) Console.Error.WriteLine("system={0:F1}% task={1:F1}% headroom={2}MiB active={3} pool={4}% tasks={5} leader={6} cap={7:F2}% processes={8} demand={9:F2}%",
+                    busy, own, now.freeMiB, now.interactive, budget, pool.Count, pool.Leader, cap / 100.0, now.processes - 1, pool.Request / 100.0);
+            }
+            return child.ExitCode;
+        }
+    }
+    static int Main(string[] args) {
+        try { return Run(args); }
+        catch (Exception e) { Console.Error.WriteLine("LocalTask: " + e.Message); return 1; }
+    }
+}
