@@ -10,7 +10,7 @@
 > **Codex**　这叫**变更影响分析**。先找出关联用例，再看哪些用例的操作步骤或预期结果会跟着变。
 
 ```text
-请帮我安装个人技能 https://github.com/ParfoisMeng/Articulate/tree/main/skills/articulate
+请帮我安装个人技能 https://github.com/ParfoisMeng/skills/tree/main/skills/articulate
 请保留全局 AGENTS.md 的现有内容，补充一条偏好：当我的描述有贴切的专业说法时，主动使用 articulate，用一句白话解释它和当前问题的关系，然后继续原任务。
 ```
 
@@ -23,7 +23,7 @@
 **适用环境**　Windows x64、PowerShell 7 和 64 位 .NET Framework 编译器。[安装脚本](skills/manage-local-load/scripts/Install-LocalTask.ps1) 在本机编译 [LocalTask 源码](skills/manage-local-load/scripts/LocalTask.cs)，将调度器放到 Codex 主目录的 `scripts` 下。
 
 ```text
-请在 Windows 上安装个人技能 https://github.com/ParfoisMeng/Articulate/tree/main/skills/manage-local-load ，按技能说明用 PowerShell 7 安装 LocalTask，并运行一条轻量命令验证。
+请安装这个 Windows 个人技能，并按技能说明用 PowerShell 7 安装 LocalTask，运行一条轻量命令验证。技能地址 https://github.com/ParfoisMeng/skills/tree/main/skills/manage-local-load
 请保留全局 AGENTS.md 的现有内容，补充一条偏好：在 Windows 上启动本地重任务前，主动使用 manage-local-load。
 ```
 
